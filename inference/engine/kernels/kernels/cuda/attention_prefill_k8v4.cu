@@ -19,6 +19,7 @@
 // producer warps decode code tiles into F16 operands beside its MMA warps
 // (every product is F16).
 
+#define ATTENTION_KEYS SEISMIC_TUNE_KEYS
 #define ATTENTION_STAGES SEISMIC_TUNE_STAGES
 #define ATTENTION_COLUMNS SEISMIC_TUNE_COLUMNS
 #define ATTENTION_Q_REGISTERS SEISMIC_TUNE_QREG

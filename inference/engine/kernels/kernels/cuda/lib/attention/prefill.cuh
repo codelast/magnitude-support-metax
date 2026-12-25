@@ -335,10 +335,21 @@ constexpr u32 MMA_WARPS = EMPTY + STAGES;
 constexpr u32 PAIR = MMA_WARPS + 1;
 static_assert(!SPLIT_SCORES || PAIR + WARPS <= 16, "the pairs' barriers fit the named barriers");
 __device__ __forceinline__ void named_sync(u32 id, u32 threads) {
+#if defined(__MACACC__)
+    (void)id;
+    (void)threads;
+    __syncthreads();
+#else
     asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(threads) : "memory");
+#endif
 }
 __device__ __forceinline__ void named_arrive(u32 id, u32 threads) {
+#if defined(__MACACC__)
+    (void)id;
+    (void)threads;
+#else
     asm volatile("bar.arrive %0, %1;" ::"r"(id), "r"(threads) : "memory");
+#endif
 }
 
 struct Tile {
@@ -1744,7 +1755,9 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     auto cold_lane_token = [&](int s_idx, int s_first, int &s_held, int lane_r,
                                int &cur_walk, int &cur_span, int &cur_base) -> int {
         u8 *p_base = reinterpret_cast<u8 *>(plan);
+#if !defined(__MACACC__)
         asm volatile("" : "+r"(s_idx), "+r"(s_first), "+r"(s_held), "+l"(p_base));
+#endif
         const PositionPlan *lp = reinterpret_cast<const PositionPlan *>(p_base);
         const PositionWalk &w = lp->walk[s_idx];
         if (cur_walk != s_idx || s_first < cur_base) {

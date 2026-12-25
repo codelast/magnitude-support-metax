@@ -489,6 +489,11 @@ impl Device {
         self.luid
     }
 
+    /// Whether this device is MetaX's CUDA-compatibility driver.
+    pub fn metax(&self) -> bool {
+        self.context.driver.metax
+    }
+
     /// Live host bytes currently registered with `cuMemHostRegister` on this
     /// device's context.
     pub fn registered_host_bytes(&self) -> u64 {

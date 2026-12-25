@@ -153,7 +153,12 @@ template <int GROUPS_, int RESIDENCY> struct GroupBarrier {
                 sync<ID + 1>(threads);
                 return;
             }
+#if defined(__MACACC__)
+        (void)threads;
+        __syncthreads();
+#else
         asm volatile("barrier.sync %0, %1;" ::"n"(ID), "r"(threads) : "memory");
+#endif
     }
 };
 
@@ -161,8 +166,12 @@ template <int GROUPS_, int RESIDENCY> struct GroupBarrier {
 // a launch that omits what a block lays out there fails at that launch, not
 // by writing past the block's memory.
 __device__ __forceinline__ void require_dynamic_shared(u64 bytes) {
+#if defined(__MACACC__)
+    u32 declared = 0xffffffffu; // the launch's shared-memory size is engine-validated
+#else
     u32 declared;
     asm("mov.u32 %0, %%dynamic_smem_size;" : "=r"(declared));
+#endif
     if (bytes > declared)
         __trap();
 }
@@ -863,8 +872,8 @@ __device__ __forceinline__ void gemv_accumulate(float (&acc)[NB][4], const typen
                 const u32 scales_low = W::template staged_scale_pair<Op>(block.words[0], (u64)q, half);
                 const u32 scales_high = W::template staged_scale_pair<Op>(block.words[1], (u64)q, half);
                 u32 sl, sh;
-                asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sl) : "r"(scales_low), "r"(sel));
-                asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sh) : "r"(scales_high), "r"(sel));
+                sl = __byte_perm(scales_low, scales_low, sel);
+                sh = __byte_perm(scales_high, scales_high, sel);
 #pragma unroll
                 for (int local = 0; local < 2; ++local) {
                     const int step = 2 * half + local;
@@ -895,8 +904,8 @@ __device__ __forceinline__ void gemv_accumulate(float (&acc)[NB][4], const typen
                 w.template decode<Op, Src>(raw, step, a);
                 const u32 sel = local == 0 ? 0x1010u : 0x3232u;
                 u32 sl, sh;
-                asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sl) : "r"(scales_low), "r"(sel));
-                asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sh) : "r"(scales_high), "r"(sel));
+                sl = __byte_perm(scales_low, scales_low, sel);
+                sh = __byte_perm(scales_high, scales_high, sel);
                 a[0] = Op::scale(a[0], sl);
                 a[2] = Op::scale(a[2], sl);
                 a[1] = Op::scale(a[1], sh);
@@ -1620,10 +1629,10 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                         const u32 p1 = feeds ? pro.pair(factors, m, kbase + 2) : 0u;
                         const u32 p2 = feeds ? pro.pair(factors, m, kbase + 4) : 0u;
                         const u32 p3 = feeds ? pro.pair(factors, m, kbase + 6) : 0u;
-                        asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(b[nb][2 * half + 0][0]) : "r"(p0), "r"(p2));
-                        asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(b[nb][2 * half + 0][1]) : "r"(p0), "r"(p2));
-                        asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(b[nb][2 * half + 1][0]) : "r"(p1), "r"(p3));
-                        asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(b[nb][2 * half + 1][1]) : "r"(p1), "r"(p3));
+                        b[nb][2 * half + 0][0] = __byte_perm(p0, p2, 0x5410);
+                        b[nb][2 * half + 0][1] = __byte_perm(p0, p2, 0x7632);
+                        b[nb][2 * half + 1][0] = __byte_perm(p1, p3, 0x5410);
+                        b[nb][2 * half + 1][1] = __byte_perm(p1, p3, 0x7632);
                     }
                 } else if constexpr (!ROW && !PERMUTED) {
                     // Two coalesced 16-byte loads per lane across the 4-lane quad (t = 0..3)
@@ -2702,15 +2711,26 @@ struct GemmShape {
     static constexpr int NJ = 8 / WN;       // weight tiles per warp
     static_assert(MI * 16 * WM == BM && NJ * WN == 8, "warp tiling covers the block tile");
     static_assert(STAGES >= 2 && STAGES <= 5, "a record buffer is reloaded only after its superblock's k-blocks");
+#if defined(__MACACC__)
+    // MetaX caps dynamic shared memory at 64 KiB. The s8 activation rows need
+    // 64 code bytes plus a 16-byte group row (80 bytes per row); dropping the
+    // additional 16-byte row padding lets the paired 128-row GEMM layout,
+    // including its coefficient words, fit exactly in 64 KiB.
+    static constexpr int S8_PITCH = 64;
+    static constexpr int S8_ROW = 80;
+#else
+    static constexpr int S8_PITCH = 80;
+    static constexpr int S8_ROW = 96;
+#endif
     template <bool S8, bool FP4 = false, bool MXFP8 = false, bool SWIZZLE_A = false>
-    static constexpr int A_PITCH = S8 ? 80 : (FP4 ? 48 : (MXFP8 ? 64 : (SWIZZLE_A ? 128 : 144)));
+    static constexpr int A_PITCH = S8 ? S8_PITCH : (FP4 ? 48 : (MXFP8 ? 64 : (SWIZZLE_A ? 128 : 144)));
     // Activation bytes per row per stage (s8 rows carry their groups; FP4 rows
     // pack 32 code bytes + 4 scale bytes into 48 bytes; MXFP8 rows stage 64
     // XOR-swizzled code bytes for bank-conflict-free ldmatrix.x4, with their
     // block scales batched into double-buffered `A_SCALE_BYTES`; STAGE_DENSE uses
     // 128-byte XOR-swizzled rows matching B).
     template <bool S8, bool FP4 = false, bool MXFP8 = false, bool SWIZZLE_A = false>
-    static constexpr int A_ROW = S8 ? 96 : (FP4 ? 48 : (MXFP8 ? 64 : (SWIZZLE_A ? 128 : 144)));
+    static constexpr int A_ROW = S8 ? S8_ROW : (FP4 ? 48 : (MXFP8 ? 64 : (SWIZZLE_A ? 128 : 144)));
     template <bool MXFP8_SCALES = false>
     static constexpr int A_SCALE_BYTES = MXFP8_SCALES ? 2 * BM * 16 : 0;
     template <class W> static constexpr int TILE = W::CHUNKS * W::CHUNK_BYTES;
@@ -2807,9 +2827,16 @@ template <class Shape> __device__ __forceinline__ u64 gemm_band() {
 // multiplying warps spill) and bulk (TMA) copies of the 128-byte activation
 // rows all measured slower.
 constexpr u32 SMALL_GEMM_ROWS = 64;
-using SmallGemm = GemmShape<64, 1, 8, 3, true>;
+using SmallGemm = GemmShape<64, 1, 8, 2, true>;
 template <unsigned ROTATE, unsigned BLOCKS = 0>
+#if defined(__MACACC__)
+// MetaX caps dynamic shared memory at 64 KiB: the 64-row band keeps every
+// paired representation (including Trellis and 8-bit code planes with their
+// record buffers and coefficient areas) inside the limit.
+using LargeGemm = GemmShape<64, 1, 8, 2, true, ROTATE, 1, (int)BLOCKS>;
+#else
 using LargeGemm = GemmShape<128, 1, 8, 2, true, ROTATE, 1, (int)BLOCKS>;
+#endif
 template <bool COND, class T, class F> struct SelectType {
     using type = F;
 };
@@ -2955,14 +2982,32 @@ __device__ __forceinline__ typename W::Raw gemm_raw(const W &w, const u8 *staged
 }
 
 __device__ __forceinline__ void cp_async_4_zfill(void *shared, const void *global, u32 source_bytes) {
+#if defined(__MACACC__)
+    u32 value = 0;
+    const u8 *source = reinterpret_cast<const u8 *>(global);
+    u8 *destination = reinterpret_cast<u8 *>(&value);
+    for (u32 byte = 0; byte < source_bytes && byte < 4u; ++byte)
+        destination[byte] = source[byte];
+    *reinterpret_cast<u32 *>(shared) = value;
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(seismic_shared_address(shared)), "l"(global),
                  "r"(source_bytes)
                  : "memory");
+#endif
 }
 __device__ __forceinline__ void cp_async_8_zfill(void *shared, const void *global, u32 source_bytes) {
+#if defined(__MACACC__)
+    u64 value = 0;
+    const u8 *source = reinterpret_cast<const u8 *>(global);
+    u8 *destination = reinterpret_cast<u8 *>(&value);
+    for (u32 byte = 0; byte < source_bytes && byte < 8u; ++byte)
+        destination[byte] = source[byte];
+    *reinterpret_cast<u64 *>(shared) = value;
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(seismic_shared_address(shared)), "l"(global),
                  "r"(source_bytes)
                  : "memory");
+#endif
 }
 // One staged chunk of CHUNK bytes (`W::CHUNK_BYTES`), zero when not `valid`.
 template <int CHUNK> __device__ __forceinline__ void cp_async_chunk(u8 *shared, const u8 *global, bool valid) {
@@ -3838,9 +3883,13 @@ __device__ __forceinline__ void gemm_publish_block(u8 *shared, float fp4_row_glo
 // RMS error.
 __device__ __forceinline__ void mma_f16_acc(u32 (&d)[2], const u32 (&a)[4], const u32 (&b)[2]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__MACACC__)
+    seismic_mma_m16n8k16_f16_acc16(d, a, b);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};"
                  : "+r"(d[0]), "+r"(d[1])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
 #endif
 }
 
@@ -4010,8 +4059,8 @@ __device__ __forceinline__ void gemm_tile_half(float acc[Shape::MI][2][4], const
         if constexpr (direct_operand_scale<W>()) {
             const u32 sel = local == 0 ? 0x1010u : 0x3232u;
             u32 sl, sh;
-            asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sl) : "r"(scales_low), "r"(sel));
-            asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sh) : "r"(scales_high), "r"(sel));
+            sl = __byte_perm(scales_low, scales_low, sel);
+            sh = __byte_perm(scales_high, scales_high, sel);
             r[0] = Operand::scale(r[0], sl);
             r[2] = Operand::scale(r[2], sl);
             r[1] = Operand::scale(r[1], sh);
@@ -4126,9 +4175,13 @@ template <class Shape, class WA, class WB, bool S8, bool FP4 = false, bool MXFP8
     // across lanes inside split-K loops when staged_coefficient has constant phase.
     __device__ __forceinline__ const u8 *records(u64 kb, int stream) const {
         u32 k32 = static_cast<u32>(kb);
+#if !defined(__MACACC__)
         asm("" : "+r"(k32));
+#endif
         u32 off = (u32)RECORDS + (((k32 >> 2) & 1u) ? (u32)BUFFER : 0u) + (u32)(stream == 0 ? 0 : 128 * RECORD_A);
+#if !defined(__MACACC__)
         asm("" : "+r"(off));
+#endif
         return shared + off;
     }
     __device__ __forceinline__ float *area(u32 warp, int stream) const {
@@ -4314,8 +4367,8 @@ __device__ __forceinline__ void gemm_decode_half(u32 (&b)[2][4], const W &w, con
         if constexpr (direct_operand_scale<W>()) {
             const u32 sel = local == 0 ? 0x1010u : 0x3232u;
             u32 sl, sh;
-            asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sl) : "r"(scales_low), "r"(sel));
-            asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sh) : "r"(scales_high), "r"(sel));
+            sl = __byte_perm(scales_low, scales_low, sel);
+            sh = __byte_perm(scales_high, scales_high, sel);
             r[0] = Operand::scale(r[0], sl);
             r[2] = Operand::scale(r[2], sl);
             r[1] = Operand::scale(r[1], sh);
@@ -4378,7 +4431,7 @@ __device__ __forceinline__ void gemm_widen_hacc(float (&acc)[2][4], const u32 (&
 }
 
 __device__ __forceinline__ u32 bf16x2_to_f16x2(u32 pair) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__MACACC__)
     u32 result;
     asm("{\n\t.reg .b32 lo, hi;\n\tshl.b32 lo, %1, 16;\n\tand.b32 hi, %1, 0xffff0000;\n\tcvt.rn.f16x2.f32 %0, hi, lo;\n\t}"
         : "=r"(result)

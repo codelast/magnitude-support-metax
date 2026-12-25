@@ -172,6 +172,40 @@ use seismic_memory::entry::{Backed, Change, Charge, DropInChange, Entry, ScopedD
 pub type Handle = *mut c_void;
 type ResultCode = c_int;
 
+/// Whether a device name is MetaX's (the MACA CUDA-compatibility
+/// implementation). MetaX's `libcuda` selects the unversioned driver entry
+/// points for several calls: its `_v2` symbols either return
+/// `CUDA_ERROR_NOT_SUPPORTED` or are absent.
+pub(crate) fn is_metax_name(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().starts_with("metax")
+}
+
+/// Resolve one driver symbol. A selector is `modern` or
+/// `modern\0legacy`: on MetaX the legacy name is used when given.
+unsafe fn driver_symbol<T: Copy>(library: &Library, selector: &str, metax: bool) -> Result<T, String> {
+    let mut parts = selector.splitn(2, '\0');
+    let modern = parts.next().unwrap_or("");
+    let legacy = parts.next();
+    let name = match (metax, legacy) {
+        (true, Some(legacy)) => legacy,
+        _ => modern,
+    };
+    unsafe {
+        library
+            .get::<T>(format!("{name}\0").as_bytes())
+            .map(|symbol| *symbol)
+            .map_err(|error| format!("CUDA driver symbol {name}: {error}"))
+    }
+}
+
+unsafe fn optional_driver_symbol<T: Copy>(
+    library: &Library,
+    selector: &str,
+    metax: bool,
+) -> Option<T> {
+    driver_symbol::<T>(library, selector, metax).ok()
+}
+
 macro_rules! driver {
     (
         $( $field:ident: $ty:ty => $symbol:literal ),* $(,)?;
@@ -185,35 +219,107 @@ macro_rules! driver {
             $(pub $optional: Option<$optional_ty>,)*
             /// The enqueue calls ([`crate::enqueue`]).
             pub enqueue: crate::enqueue::Enqueue,
+            /// Whether the loaded driver is MetaX's CUDA-compatibility driver.
+            pub metax: bool,
             _library: Library,
         }
         impl Driver {
             fn load_library() -> Result<Self, String> {
                 #[cfg(target_os = "windows")]
-                let names = &["nvcuda.dll"];
+                let mut names: Vec<String> = vec!["nvcuda.dll".to_owned()];
                 #[cfg(not(target_os = "windows"))]
-                let names = &["libcuda.so.1"];
+                let mut names: Vec<String> = Vec::new();
+                #[cfg(not(target_os = "windows"))]
+                {
+                    if let Some(configured) = std::env::var_os("SEISMIC_CUDA_DRIVER_LIBRARY") {
+                        names.push(configured.to_string_lossy().into_owned());
+                    }
+                    names.extend([
+                        "libcuda.so.1".to_owned(),
+                        "/opt/maca/tools/cu-bridge/lib/libcuda.so.1".to_owned(),
+                        "/opt/maca/lib/libsymbol_cu.so".to_owned(),
+                    ]);
+                }
                 let mut errors = Vec::new();
-                for name in names {
+                for name in &names {
                     // CUDA driver symbols have the documented C ABI. Keeping the
                     // library in `Driver` preserves every copied function pointer.
                     let library = match unsafe { Library::new(name) } {
                         Ok(library) => library,
                         Err(error) => {
-                            errors.push(error.to_string());
+                            errors.push(format!("{name}: {error}"));
                             continue;
                         }
                     };
+                    // A host can carry an NVIDIA driver library with no NVIDIA
+                    // device beside MetaX's compatibility driver; probe before
+                    // committing to a library.
+                    let metax = unsafe {
+                        let init: unsafe extern "system" fn(c_uint) -> ResultCode =
+                            match library.get(b"cuInit\0") {
+                                Ok(symbol) => *symbol,
+                                Err(error) => {
+                                    errors.push(format!("{name}: cuInit: {error}"));
+                                    continue;
+                                }
+                            };
+                        if init(0) != 0 {
+                            errors.push(format!("{name}: cuInit failed"));
+                            continue;
+                        }
+                        let count: unsafe extern "system" fn(*mut c_int) -> ResultCode =
+                            match library.get(b"cuDeviceGetCount\0") {
+                                Ok(symbol) => *symbol,
+                                Err(error) => {
+                                    errors.push(format!("{name}: cuDeviceGetCount: {error}"));
+                                    continue;
+                                }
+                            };
+                        let mut devices = 0;
+                        if count(&mut devices) != 0 || devices <= 0 {
+                            errors.push(format!("{name}: no CUDA devices"));
+                            continue;
+                        }
+                        let get: unsafe extern "system" fn(*mut c_int, c_int) -> ResultCode =
+                            match library.get(b"cuDeviceGet\0") {
+                                Ok(symbol) => *symbol,
+                                Err(error) => {
+                                    errors.push(format!("{name}: cuDeviceGet: {error}"));
+                                    continue;
+                                }
+                            };
+                        let get_name: unsafe extern "system" fn(*mut c_char, c_int, c_int) -> ResultCode =
+                            match library.get(b"cuDeviceGetName\0") {
+                                Ok(symbol) => *symbol,
+                                Err(error) => {
+                                    errors.push(format!("{name}: cuDeviceGetName: {error}"));
+                                    continue;
+                                }
+                            };
+                        let mut device = 0;
+                        let mut device_name = [0 as c_char; 256];
+                        if get(&mut device, 0) == 0
+                            && get_name(device_name.as_mut_ptr(), device_name.len() as c_int, device) == 0
+                        {
+                            device_name[device_name.len() - 1] = 0;
+                            is_metax_name(CStr::from_ptr(device_name.as_ptr()).to_string_lossy().as_ref())
+                        } else {
+                            false
+                        }
+                    };
                     unsafe {
-                        $(let $field: $ty = *library
-                            .get(concat!($symbol, "\0").as_bytes())
-                            .map_err(|e| format!("CUDA driver symbol {}: {e}", $symbol))?;)*
-                        $(let $optional: Option<$optional_ty> = library
-                            .get::<$optional_ty>(concat!($optional_symbol, "\0").as_bytes())
-                            .ok()
-                            .map(|symbol| *symbol);)*
-                        let enqueue = crate::enqueue::Enqueue::load(&library)?;
-                        let driver = Self { $($field,)* $($optional,)* enqueue, _library: library };
+                        $(let $field: $ty = driver_symbol(&library, $symbol, metax)
+                            .map_err(|error| format!("{name}: {error}"))?;)*
+                        $(let $optional: Option<$optional_ty> = optional_driver_symbol::<$optional_ty>(
+                            &library, $optional_symbol, metax);)*
+                        let enqueue = crate::enqueue::Enqueue::load(&library, metax)?;
+                        let driver = Self {
+                            $($field,)*
+                            $($optional,)*
+                            enqueue,
+                            metax,
+                            _library: library,
+                        };
                         driver.check((driver.init)(0), "initialization").map_err(|e| e.to_string())?;
                         return Ok(driver);
                     }
@@ -232,40 +338,40 @@ driver! {
     device_attribute: unsafe extern "system" fn(*mut c_int, c_int, c_int) -> ResultCode => "cuDeviceGetAttribute",
     device_can_access_peer: unsafe extern "system" fn(*mut c_int, c_int, c_int) -> ResultCode => "cuDeviceCanAccessPeer",
     ctx_enable_peer_access: unsafe extern "system" fn(Handle, c_uint) -> ResultCode => "cuCtxEnablePeerAccess",
-    device_total_memory: unsafe extern "system" fn(*mut usize, c_int) -> ResultCode => "cuDeviceTotalMem_v2",
-    memory_info: unsafe extern "system" fn(*mut usize, *mut usize) -> ResultCode => "cuMemGetInfo_v2",
+    device_total_memory: unsafe extern "system" fn(*mut usize, c_int) -> ResultCode => "cuDeviceTotalMem_v2\0cuDeviceTotalMem",
+    memory_info: unsafe extern "system" fn(*mut usize, *mut usize) -> ResultCode => "cuMemGetInfo_v2\0cuMemGetInfo",
     driver_version: unsafe extern "system" fn(*mut c_int) -> ResultCode => "cuDriverGetVersion",
     primary_context_retain: unsafe extern "system" fn(*mut Handle, c_int) -> ResultCode => "cuDevicePrimaryCtxRetain",
-    primary_context_release: unsafe extern "system" fn(c_int) -> ResultCode => "cuDevicePrimaryCtxRelease_v2",
+    primary_context_release: unsafe extern "system" fn(c_int) -> ResultCode => "cuDevicePrimaryCtxRelease_v2\0cuDevicePrimaryCtxRelease",
     primary_context_state: unsafe extern "system" fn(c_int, *mut c_uint, *mut c_int) -> ResultCode => "cuDevicePrimaryCtxGetState",
     context_get: unsafe extern "system" fn(*mut Handle) -> ResultCode => "cuCtxGetCurrent",
     context_set: unsafe extern "system" fn(Handle) -> ResultCode => "cuCtxSetCurrent",
     context_get_limit: unsafe extern "system" fn(*mut usize, c_int) -> ResultCode => "cuCtxGetLimit",
     context_set_limit: unsafe extern "system" fn(c_int, usize) -> ResultCode => "cuCtxSetLimit",
     stream_create: unsafe extern "system" fn(*mut Handle, c_uint) -> ResultCode => "cuStreamCreate",
-    stream_destroy: unsafe extern "system" fn(Handle) -> ResultCode => "cuStreamDestroy_v2",
+    stream_destroy: unsafe extern "system" fn(Handle) -> ResultCode => "cuStreamDestroy_v2\0cuStreamDestroy",
     stream_query: unsafe extern "system" fn(Handle) -> ResultCode => "cuStreamQuery",
     stream_synchronize: unsafe extern "system" fn(Handle) -> ResultCode => "cuStreamSynchronize",
     event_create: unsafe extern "system" fn(*mut Handle, c_uint) -> ResultCode => "cuEventCreate",
-    event_destroy: unsafe extern "system" fn(Handle) -> ResultCode => "cuEventDestroy_v2",
+    event_destroy: unsafe extern "system" fn(Handle) -> ResultCode => "cuEventDestroy_v2\0cuEventDestroy",
     event_synchronize: unsafe extern "system" fn(Handle) -> ResultCode => "cuEventSynchronize",
     event_query: unsafe extern "system" fn(Handle) -> ResultCode => "cuEventQuery",
     event_elapsed_time: unsafe extern "system" fn(*mut f32, Handle, Handle) -> ResultCode => "cuEventElapsedTime",
-    allocate: unsafe extern "system" fn(*mut u64, usize) -> ResultCode => "cuMemAlloc_v2",
+    allocate: unsafe extern "system" fn(*mut u64, usize) -> ResultCode => "cuMemAlloc_v2\0cuMemAlloc",
     allocate_managed: unsafe extern "system" fn(*mut u64, usize, c_uint) -> ResultCode => "cuMemAllocManaged",
-    free: unsafe extern "system" fn(u64) -> ResultCode => "cuMemFree_v2",
-    allocate_host: unsafe extern "system" fn(*mut *mut c_void, usize) -> ResultCode => "cuMemAllocHost_v2",
-    free_host: unsafe extern "system" fn(*mut c_void) -> ResultCode => "cuMemFreeHost",
+    free: unsafe extern "system" fn(u64) -> ResultCode => "cuMemFree_v2\0cuMemFree",
+    allocate_host: unsafe extern "system" fn(*mut *mut c_void, usize) -> ResultCode => "cuMemAllocHost_v2\0cuMemAllocHost",
+    free_host: unsafe extern "system" fn(*mut c_void) -> ResultCode => "cuMemFreeHost\0cudaFreeHost",
     host_alloc: unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> ResultCode => "cuMemHostAlloc",
-    host_device_pointer: unsafe extern "system" fn(*mut u64, *mut c_void, c_uint) -> ResultCode => "cuMemHostGetDevicePointer_v2",
-    host_register: unsafe extern "system" fn(*mut c_void, usize, c_uint) -> ResultCode => "cuMemHostRegister_v2",
+    host_device_pointer: unsafe extern "system" fn(*mut u64, *mut c_void, c_uint) -> ResultCode => "cuMemHostGetDevicePointer_v2\0cuMemHostGetDevicePointer",
+    host_register: unsafe extern "system" fn(*mut c_void, usize, c_uint) -> ResultCode => "cuMemHostRegister_v2\0cuMemHostRegister",
     host_unregister: unsafe extern "system" fn(*mut c_void) -> ResultCode => "cuMemHostUnregister",
     module_load: unsafe extern "system" fn(*mut Handle, *const c_void, c_uint, *mut c_int, *mut *mut c_void) -> ResultCode => "cuModuleLoadDataEx",
     module_unload: unsafe extern "system" fn(Handle) -> ResultCode => "cuModuleUnload",
     module_function: unsafe extern "system" fn(*mut Handle, Handle, *const c_char) -> ResultCode => "cuModuleGetFunction",
-    module_global: unsafe extern "system" fn(*mut u64, *mut usize, Handle, *const c_char) -> ResultCode => "cuModuleGetGlobal_v2",
-    link_create: unsafe extern "system" fn(c_uint, *mut c_int, *mut *mut c_void, *mut Handle) -> ResultCode => "cuLinkCreate_v2",
-    link_add_data: unsafe extern "system" fn(Handle, c_int, *mut c_void, usize, *const c_char, c_uint, *mut c_int, *mut *mut c_void) -> ResultCode => "cuLinkAddData_v2",
+    module_global: unsafe extern "system" fn(*mut u64, *mut usize, Handle, *const c_char) -> ResultCode => "cuModuleGetGlobal_v2\0cuModuleGetGlobal",
+    link_create: unsafe extern "system" fn(c_uint, *mut c_int, *mut *mut c_void, *mut Handle) -> ResultCode => "cuLinkCreate_v2\0cuLinkCreate",
+    link_add_data: unsafe extern "system" fn(Handle, c_int, *mut c_void, usize, *const c_char, c_uint, *mut c_int, *mut *mut c_void) -> ResultCode => "cuLinkAddData_v2\0cuLinkAddData",
     link_complete: unsafe extern "system" fn(Handle, *mut *mut c_void, *mut usize) -> ResultCode => "cuLinkComplete",
     link_destroy: unsafe extern "system" fn(Handle) -> ResultCode => "cuLinkDestroy",
     function_attribute: unsafe extern "system" fn(*mut c_int, c_int, Handle) -> ResultCode => "cuFuncGetAttribute",
@@ -284,6 +390,10 @@ driver! {
         graph_exec_batch_mem_op_node_set_params: unsafe extern "system" fn(Handle, Handle, *const BatchMemOpNodeParams) -> ResultCode => "cuGraphExecBatchMemOpNodeSetParams",
         // Driver API 11.7+: batched stream memory operations on a stream.
         stream_batch_mem_op: unsafe extern "system" fn(Handle, c_uint, *mut StreamMemOp, c_uint) -> ResultCode => "cuStreamBatchMemOp_v2",
+        // MetaX's cuGraphAddMemcpyNode rejects valid 1D copies; the runtime
+        // 1D entry point works on the same driver graph and node handles.
+        memcpy_node_1d_add: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, *mut c_void, *const c_void, usize, c_int) -> ResultCode => "cudaGraphAddMemcpyNode1D",
+        memcpy_node_1d_set: unsafe extern "system" fn(Handle, Handle, *mut c_void, *const c_void, usize, c_int) -> ResultCode => "cudaGraphExecMemcpyNodeSetParams1D",
         // Driver API 8.0+: peer-to-peer link capability attributes.
         device_get_p2p_attribute: unsafe extern "system" fn(*mut c_int, c_int, c_int, c_int) -> ResultCode => "cuDeviceGetP2PAttribute",
         // Driver API 11.1+: event wait node in a graph.
@@ -296,11 +406,14 @@ driver! {
             => "cuDeviceGetLuid",
         // Driver API 12.0+: explicitly built kernel graphs (direct-native replay).
         graph_create: unsafe extern "system" fn(*mut Handle, c_uint) -> ResultCode => "cuGraphCreate",
-        graph_add_kernel_node: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, *const KernelNodeParams) -> ResultCode => "cuGraphAddKernelNode_v2",
+        graph_add_kernel_node: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, *const KernelNodeParams) -> ResultCode => "cuGraphAddKernelNode_v2\0cuGraphAddKernelNode",
         graph_instantiate: unsafe extern "system" fn(*mut Handle, Handle, u64) -> ResultCode => "cuGraphInstantiateWithFlags",
+        // Driver API 11.0+: the pre-flags graph instantiation, carrying the
+        // error node and log buffer. MetaX exposes this form only.
+        graph_instantiate_legacy: unsafe extern "system" fn(*mut Handle, Handle, *mut Handle, *mut c_char, usize) -> ResultCode => "cuGraphInstantiate",
         graph_exec_destroy: unsafe extern "system" fn(Handle) -> ResultCode => "cuGraphExecDestroy",
         graph_destroy: unsafe extern "system" fn(Handle) -> ResultCode => "cuGraphDestroy",
-        graph_exec_kernel_node_set_params: unsafe extern "system" fn(Handle, Handle, *const KernelNodeParams) -> ResultCode => "cuGraphExecKernelNodeSetParams_v2",
+        graph_exec_kernel_node_set_params: unsafe extern "system" fn(Handle, Handle, *const KernelNodeParams) -> ResultCode => "cuGraphExecKernelNodeSetParams_v2\0cuGraphExecKernelNodeSetParams",
         // Driver API 10.0+: a node that performs a host/device memcpy, and its
         // parameters updated on an executable graph.
         graph_add_memcpy_node: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, *const Memcpy3DParams, Handle) -> ResultCode => "cuGraphAddMemcpyNode",
@@ -318,7 +431,7 @@ driver! {
         // launch, where modules load lazily (`CUDA_MODULE_LOADING`).
         function_load: unsafe extern "system" fn(Handle) -> ResultCode => "cuFuncLoad",
         // Driver API 12.3+: typed graph edges (programmatic dependent launch).
-        graph_add_dependencies: unsafe extern "system" fn(Handle, *const Handle, *const Handle, *const EdgeData, usize) -> ResultCode => "cuGraphAddDependencies_v2",
+        graph_add_dependencies: unsafe extern "system" fn(Handle, *const Handle, *const Handle, *const EdgeData, usize) -> ResultCode => "cuGraphAddDependencies_v2\0cuGraphAddDependencies",
         // Driver API 8.0+: managed memory placement and page-table hints.
         memory_advise: unsafe extern "system" fn(u64, usize, c_int, c_int) -> ResultCode => "cuMemAdvise",
         // Driver API 10.2+: virtual memory management and host-NUMA physical blocks (CUDA 12.2+).
@@ -2361,6 +2474,32 @@ pub(crate) enum Edge {
     Programmatic,
 }
 
+/// MetaX rejects `cuGraphAddMemcpyNode` for valid 1D copies; translate the
+/// parameters to the runtime `cudaGraphAddMemcpyNode1D` form
+/// (`dst`, `src`, `bytes`, `cudaMemcpyKind`).
+fn memcpy_1d(params: &Memcpy3DParams) -> Option<(*mut c_void, *const c_void, usize, c_int)> {
+    if params.height != 1 || params.depth != 1 || params.width_in_bytes == 0 {
+        return None;
+    }
+    let kind = match (params.src_memory_type, params.dst_memory_type) {
+        (1, 2) => 1,
+        (2, 1) => 2,
+        (2, 2) => 3,
+        _ => return None,
+    };
+    let dst = match params.dst_memory_type {
+        1 => params.dst_host.cast(),
+        2 => params.dst_device as *mut c_void,
+        _ => return None,
+    };
+    let src = match params.src_memory_type {
+        1 => params.src_host.cast(),
+        2 => params.src_device as *const c_void,
+        _ => return None,
+    };
+    Some((dst, src, params.width_in_bytes, kind))
+}
+
 fn graph_symbol<F: Copy>(symbol: Option<F>) -> Result<F, DriverError> {
     symbol.ok_or(DriverError {
         operation: "kernel graph",
@@ -2644,18 +2783,24 @@ impl Graph {
         let id = self.next_dag_node_id()?;
         let _current = self.context.enter()?;
         let mut raw = std::ptr::null_mut();
+        let deps_ptr = if dependencies.is_empty() { std::ptr::null() } else { dependencies.as_ptr() };
+        let deps_len = dependencies.len();
+        let runtime_1d = if self.context.driver.metax { memcpy_1d(params) } else { None };
         unsafe {
-            self.context.driver.check(
-                add(
+            let result = match (runtime_1d, self.context.driver.memcpy_node_1d_add) {
+                (Some((dst, src, bytes, kind)), Some(add_1d)) => add_1d(
+                    &mut raw, self.raw, deps_ptr, deps_len, dst, src, bytes, kind,
+                ),
+                _ => add(
                     &mut raw,
                     self.raw,
-                    dependencies.as_ptr(),
-                    dependencies.len(),
+                    deps_ptr,
+                    deps_len,
                     params,
                     self.context.raw,
                 ),
-                "kernel graph memcpy node",
-            )?;
+            };
+            self.context.driver.check(result, "kernel graph memcpy node")?;
         }
         self.dag_nodes.push(raw);
         Ok((raw, id))
@@ -3065,15 +3210,35 @@ impl Graph {
     /// caller while the executable's parameters may be set: they name its
     /// nodes ([`GraphExec::set_kernel`]).
     pub fn instantiate(&self) -> Result<GraphExec, DriverError> {
-        let instantiate = graph_symbol(self.context.driver.graph_instantiate)?;
         let _current = self.context.enter()?;
         let mut raw = std::ptr::null_mut();
         unsafe {
             let _changing = self.context.changing_memory();
-            self.context.driver.check(
-                instantiate(&mut raw, self.raw, 0),
-                "kernel graph instantiation",
-            )?;
+            if let Some(instantiate) = self.context.driver.graph_instantiate {
+                self.context.driver.check(
+                    instantiate(&mut raw, self.raw, 0),
+                    "kernel graph instantiation",
+                )?;
+            } else if let Some(legacy) = self.context.driver.graph_instantiate_legacy {
+                let mut error_node = std::ptr::null_mut();
+                let mut log = [0 as c_char; 512];
+                self.context.driver.check(
+                    legacy(
+                        &mut raw,
+                        self.raw,
+                        &mut error_node,
+                        log.as_mut_ptr(),
+                        log.len(),
+                    ),
+                    "kernel graph instantiation",
+                )?;
+            } else {
+                return Err(DriverError {
+                    operation: "kernel graph",
+                    code: 0,
+                    description: "the CUDA driver predates driver API 12.0 kernel graphs".into(),
+                });
+            }
         }
         Ok(GraphExec {
             raw,
@@ -3151,11 +3316,15 @@ impl GraphExec {
     pub fn set_memcpy(&self, node: Handle, params: &Memcpy3DParams) -> Result<(), DriverError> {
         let set = graph_symbol(self.context.driver.graph_exec_memcpy_node_set_params)?;
         let _current = self.context.enter()?;
+        let runtime_1d = if self.context.driver.metax { memcpy_1d(params) } else { None };
         unsafe {
-            self.context.driver.check(
-                set(self.raw, node, params, self.context.raw),
-                "kernel graph memcpy node parameter update",
-            )
+            let result = match (runtime_1d, self.context.driver.memcpy_node_1d_set) {
+                (Some((dst, src, bytes, kind)), Some(set_1d)) => {
+                    set_1d(self.raw, node, dst, src, bytes, kind)
+                }
+                _ => set(self.raw, node, params, self.context.raw),
+            };
+            self.context.driver.check(result, "kernel graph memcpy node parameter update")
         }
     }
 

@@ -144,6 +144,11 @@ pub(crate) struct Replays<G> {
     /// beside other loads on the device. Pruned when the last plan using a
     /// key drops ([`Self::unregister_plan`]).
     by_plan: Mutex<HashMap<u64, PlanCounts>>,
+    /// When set, every submission launches stream-ordered instead of
+    /// recording or replaying graphs: MetaX's compatibility driver does not
+    /// safely support the graph node enable/disable operations graph replay
+    /// relies on.
+    direct_only: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -166,6 +171,7 @@ impl<G> Default for Replays<G> {
             record_nanos: std::sync::atomic::AtomicU64::new(0),
             updated: std::sync::atomic::AtomicU64::new(0),
             by_plan: Mutex::new(HashMap::new()),
+            direct_only: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -638,6 +644,13 @@ impl<G: RecordedGraph> Replays<G> {
     /// caller can launch them directly without draining the device. Runs whose
     /// shape has no graph yet (or needs more graphs than exist for distinct
     /// runs within this submission) still call `prepare` and record normally.
+    /// Select the execution mode: recorded graph replay, or stream-ordered
+    /// launches when `direct_only` is set.
+    pub(crate) fn set_direct_only(&self, direct: bool) {
+        self.direct_only
+            .store(direct, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn record_or_direct(
         &self,
         graphs: &[Shaped],
@@ -648,6 +661,18 @@ impl<G: RecordedGraph> Replays<G> {
         prepare: impl FnOnce() -> Result<(), CallError>,
         mut record: impl FnMut(usize) -> Result<G, CallError>,
     ) -> Result<(Vec<Option<u64>>, TakenGraphs<'_, G>), CallError> {
+        if self
+            .direct_only
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok((
+                vec![None; graphs.len()],
+                TakenGraphs {
+                    replays: self,
+                    checked_out: Vec::new(),
+                },
+            ));
+        }
         let mut entries = self.entries();
         let taken: Vec<Option<u64>> = match Self::choose(&mut entries, graphs)? {
             Chosen::Complete(taken) => taken.into_iter().map(Some).collect(),

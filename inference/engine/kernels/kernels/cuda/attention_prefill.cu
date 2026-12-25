@@ -13,6 +13,7 @@
 // (`attention_prefill_attend`) and, where the decode entry holds no form of
 // the shape, the decode row classes (`attention_prefill_attend_rows`).
 
+#define ATTENTION_KEYS SEISMIC_TUNE_KEYS
 #define ATTENTION_STAGES SEISMIC_TUNE_STAGES
 #define ATTENTION_COLUMNS SEISMIC_TUNE_COLUMNS
 #define ATTENTION_Q_REGISTERS SEISMIC_TUNE_QREG

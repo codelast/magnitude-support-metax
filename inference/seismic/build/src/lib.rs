@@ -538,9 +538,9 @@ mod internals {
                 identity_hasher.update(&encoded);
                 let bundle_digest: [u8; 32] = identity_hasher.finalize().into();
                 let identity = hex(&bundle_digest);
-                fs::write(&bundle, &encoded).map_err(BuildError::Io)?;
+                write_if_changed(&bundle, &encoded)?;
                 let rendered = render_bundle_only(build.module(), &identity);
-                fs::write(&bindings, rendered.as_bytes()).map_err(BuildError::Io)?;
+                write_if_changed(&bindings, rendered.as_bytes())?;
                 return Ok(Artifacts {
                     bundle,
                     bindings,
@@ -550,7 +550,7 @@ mod internals {
             }
             EmitMode::Contracts => {
                 let rendered = render_contracts_only(checked)?;
-                fs::write(&bindings, rendered.as_bytes()).map_err(BuildError::Io)?;
+                write_if_changed(&bindings, rendered.as_bytes())?;
                 return Ok(Artifacts {
                     bundle,
                     bindings,
@@ -577,7 +577,7 @@ mod internals {
                     Some(cpu_library(&roots, &cpu_assets)?)
                 };
                 let rendered = render_cpu_only(checked, &native_assets, cpu_library.as_ref())?;
-                fs::write(&bindings, rendered.as_bytes()).map_err(BuildError::Io)?;
+                write_if_changed(&bindings, rendered.as_bytes())?;
                 return Ok(Artifacts {
                     bundle,
                     bindings,
@@ -598,7 +598,7 @@ mod internals {
                     contracts_crate,
                     cpu_crate,
                 )?;
-                fs::write(&bindings, rendered.as_bytes()).map_err(BuildError::Io)?;
+                write_if_changed(&bindings, rendered.as_bytes())?;
                 return Ok(Artifacts {
                     bundle,
                     bindings,
@@ -639,7 +639,7 @@ mod internals {
         identity_hasher.update(&encoded);
         let bundle_digest: [u8; 32] = identity_hasher.finalize().into();
         let identity = hex(&bundle_digest);
-        fs::write(&bundle, &encoded).map_err(BuildError::Io)?;
+        write_if_changed(&bundle, &encoded)?;
         let rendered = render(
             checked,
             build.module(),
@@ -647,7 +647,7 @@ mod internals {
             &native_assets,
             cpu_library.as_ref(),
         )?;
-        fs::write(&bindings, rendered.as_bytes()).map_err(BuildError::Io)?;
+        write_if_changed(&bindings, rendered.as_bytes())?;
         Ok(Artifacts {
             bundle,
             bindings,
@@ -4438,6 +4438,16 @@ mod internals {
     /// runtime pastes it into the source's prefix. Metal has none: its one
     /// library, the resident grid barrier, is pasted only beside a resident
     /// launch, whose names are defined with it.
+    /// Write `contents` to `path` only when they differ, so an unchanged
+    /// generated file keeps its modification time and downstream crates stay
+    /// fresh.
+    fn write_if_changed(path: &std::path::Path, contents: &[u8]) -> Result<(), BuildError> {
+        if std::fs::read(path).ok().as_deref() == Some(contents) {
+            return Ok(());
+        }
+        std::fs::write(path, contents).map_err(BuildError::Io)
+    }
+
     fn device_library(dialect: SourceDialect) -> &'static str {
         match dialect {
             SourceDialect::Cuda => include_str!("../../runtime/src/native/cuda_prelude.cuh"),

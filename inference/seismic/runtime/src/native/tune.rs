@@ -8295,13 +8295,23 @@ pub fn kernel_digest(
             super::abi::MetalFeatures::unopened(metal_tensor_ops),
         )),
         BackendName::Cuda => {
-            // NVRTC is loaded from a directory of its own and can change
-            // without the driver: its release and this build's options
-            // compile the source. It needs no device to be asked.
-            let (major, minor) = seismic_cuda::nvrtc::release()
-                .map_err(|error| declaration(format!("NVRTC is unavailable: {error}")))?;
-            digest.update(format!("nvrtc {major}.{minor};").as_bytes());
-            digest.update(seismic_cuda::nvrtc::COMPILE_OPTIONS.join(" ").as_bytes());
+            if seismic_cuda::metax_available() {
+                // MetaX forms CUDA sources through cucc rather than NVRTC.
+                digest.update(
+                    format!("cucc {};", seismic_cuda::metax_compiler_version()).as_bytes(),
+                );
+                digest.update(
+                    b"--fmad=false --ftz=false --prec-div=true --prec-sqrt=true",
+                );
+            } else {
+                // NVRTC is loaded from a directory of its own and can change
+                // without the driver: its release and this build's options
+                // compile the source. It needs no device to be asked.
+                let (major, minor) = seismic_cuda::nvrtc::release()
+                    .map_err(|error| declaration(format!("NVRTC is unavailable: {error}")))?;
+                digest.update(format!("nvrtc {major}.{minor};").as_bytes());
+                digest.update(seismic_cuda::nvrtc::COMPILE_OPTIONS.join(" ").as_bytes());
+            }
             Some(super::abi::Dialect::Cuda(super::abi::CudaFeatures::unopened()))
         }
         // The lane count is a value the prefix states, not a feature: any

@@ -59,6 +59,13 @@ const KERNEL: (&str, &str) = (
     "seismic_graph",
 );
 
+/// The same empty calibration kernel as CUDA C++ for a MetaX device, which
+/// loads CUBINs formed by `cucc` rather than PTX.
+const METAX_KERNEL: (&str, &str) = (
+    "extern \"C\" __global__ void seismic_graph(unsigned long long *seismic_word) { (void)seismic_word; }\n",
+    "seismic_graph",
+);
+
 /// What a device's instantiated graphs are charged at before [`graph_cost`]
 /// measured it there: a bound above every device measured so far (an RTX
 /// 3090 took 100,146 bytes a graph and 8,094 a node, in 2 MiB granules),
@@ -100,7 +107,10 @@ fn required_graph_symbols(driver: &driver::Driver) -> Result<(), &'static str> {
     let required: [(&'static str, bool); 9] = [
         ("cuGraphCreate", driver.graph_create.is_some()),
         ("cuGraphAddKernelNode_v2", driver.graph_add_kernel_node.is_some()),
-        ("cuGraphInstantiateWithFlags", driver.graph_instantiate.is_some()),
+        (
+            "cuGraphInstantiate",
+            driver.graph_instantiate.is_some() || driver.graph_instantiate_legacy.is_some(),
+        ),
         ("cuGraphDestroy", driver.graph_destroy.is_some()),
         ("cuGraphExecDestroy", driver.graph_exec_destroy.is_some()),
         (
@@ -157,10 +167,27 @@ fn probe_graph_support_live(ordinal: u32) -> Result<(), GraphSupportError> {
     required_graph_symbols(&driver).map_err(GraphSupportError::MissingSymbol)?;
     let ordinal_c = c_int::try_from(ordinal)
         .map_err(|_| GraphSupportError::ProbeFailed(format!("ordinal {ordinal} exceeds the driver ABI")))?;
+    let metax = driver.metax;
     let context = driver::Context::retain(driver, ordinal_c).map_err(classify_driver_error)?;
-    let (source, entry) = KERNEL;
-    let (_module, functions) = driver::load_module(&context, source.as_bytes(), &[entry])
-        .map_err(classify_jit_error)?;
+    let (_module, functions) = if metax {
+        let (text, entry) = METAX_KERNEL;
+        let source = ProgramSource {
+            text: text.to_owned(),
+            entries: vec![ProgramEntry::named(entry)],
+        };
+        let compiled = crate::metax::compile(&source).map_err(|error| {
+            GraphSupportError::ProbeFailed(format!("MetaX graph probe kernel: {error:?}"))
+        })?;
+        let kernels = compiled
+            .lowered_names
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        driver::load_module(&context, &compiled.image, &kernels).map_err(classify_jit_error)?
+    } else {
+        let (source, entry) = KERNEL;
+        driver::load_module(&context, source.as_bytes(), &[entry]).map_err(classify_jit_error)?
+    };
     let mut word = [0u8; 8];
     let mut parameters = [word.as_mut_ptr().cast::<c_void>()];
     let launch = node(functions[0], &mut parameters);
@@ -169,12 +196,14 @@ fn probe_graph_support_live(ordinal: u32) -> Result<(), GraphSupportError> {
         .push_kernel(&launch, Edge::Complete, &[])
         .map_err(classify_driver_error)?;
     let exec = graph.instantiate().map_err(classify_driver_error)?;
-    exec.set_kernel(graph.node(0), &launch)
-        .map_err(classify_driver_error)?;
-    exec.set_enabled(graph.node(0), false)
-        .map_err(classify_driver_error)?;
-    exec.set_enabled(graph.node(0), true)
-        .map_err(classify_driver_error)?;
+    if !metax {
+        exec.set_kernel(graph.node(0), &launch)
+            .map_err(classify_driver_error)?;
+        exec.set_enabled(graph.node(0), false)
+            .map_err(classify_driver_error)?;
+        exec.set_enabled(graph.node(0), true)
+            .map_err(classify_driver_error)?;
+    }
     let stream = driver::Stream::new(&context).map_err(classify_driver_error)?;
     exec.upload(&stream).map_err(classify_driver_error)?;
     exec.launch(&stream).map_err(classify_driver_error)?;
@@ -218,6 +247,12 @@ fn probe_graph_support_cached(
 /// in the process and kept for the device's ordinal after.
 /// Its kernel forms through `programs`, the device's.
 pub fn graph_cost(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCost, ExecutionError> {
+    if device.context().driver.metax {
+        // MetaX graphs are priced at the conservative bound: measuring them
+        // needs the driver's PTX JIT, which MetaX does not implement.
+        device.set_graph_cost(UNMEASURED);
+        return Ok(UNMEASURED);
+    }
     let cost = {
         let mut costs = COSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(cost) = costs.get(&device.ordinal()) {

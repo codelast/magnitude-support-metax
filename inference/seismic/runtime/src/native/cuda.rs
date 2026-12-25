@@ -130,6 +130,9 @@ pub(super) fn encode(
         super::NativeQueue::Compute => NativeStream::Compute,
         super::NativeQueue::Fill => NativeStream::Fill,
     };
+    // MetaX's compatibility driver crashes in `cuGraphNodeSetEnabled` after a
+    // graph's parameters change or it launches; launch stream-ordered there.
+    replays.set_direct_only(device.metax());
     let mut batch = if work.timed.is_some() {
         DirectBatch::timed(device, stream)
     } else if work.observed {

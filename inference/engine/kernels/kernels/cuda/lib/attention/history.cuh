@@ -419,10 +419,8 @@ static_assert(KEY_BITS == 8 && VALUE_BITS == 4, "the operand decode reads 8-bit 
 __device__ __forceinline__ u32 half_decode(u32 biased, u32 pair) {
     const u32 scales = __byte_perm(pair, 0, 0x1010);
     const u32 zeros = __byte_perm(pair, 0, 0x3232);
-    u32 code, value;
-    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(code) : "r"(biased), "r"(0x64006400u));
-    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(code), "r"(scales), "r"(zeros));
-    return value;
+    const u32 code = seismic_sub_f16x2(biased, 0x64006400u);
+    return seismic_fma_f16x2(code, scales, zeros);
 }
 
 // Eight 8-bit codes (two words) decoded with their group's (scale, zero)

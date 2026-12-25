@@ -50,9 +50,7 @@ namespace detail {
 struct None {};
 
 __device__ __forceinline__ u32 prmt(u32 a, u32 b, u32 selector) {
-    u32 value;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(value) : "r"(a), "r"(b), "r"(selector));
-    return value;
+    return __byte_perm(a, b, selector);
 }
 
 // Word `index` of a 16-byte vector.
@@ -124,11 +122,7 @@ struct OpBF16 {
     template <u32 OFFSET> __device__ static __forceinline__ u32 codes(u32 pair) {
         const u32 biased = pair | 0x43004300u;     // 128 + code
         constexpr u32 negative = 0xC300u + OFFSET; // -(128 + OFFSET), OFFSET < 128
-        u32 value;
-        asm("fma.rn.bf16x2 %0, %1, %2, %3;"
-            : "=r"(value)
-            : "r"(biased), "r"(0x3F803F80u), "r"(negative | (negative << 16)));
-        return value;
+        return seismic_fma_bf16x2(biased, 0x3F803F80u, negative | (negative << 16));
     }
     // Signed bytes `i` of `slots_low` and `slots_high`. A byte b is
     // (b & 127) - 128 (b >> 7): each half is 128 + (b & 127), exact in the
@@ -138,9 +132,7 @@ struct OpBF16 {
         const u32 pair = detail::prmt(slots_low, slots_high, (u32)i | ((u32)(4 + i) << 8));
         const u32 biased = (pair & 0x007F007Fu) | 0x43004300u;   // 128 + (b & 127)
         const u32 negative = (pair & 0x00800080u) | 0xC300C300u; // -128, or -256 where b < 0
-        u32 value;
-        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(biased), "r"(0x3F803F80u), "r"(negative));
-        return value;
+        return seismic_fma_bf16x2(biased, 0x3F803F80u, negative);
     }
     __device__ static __forceinline__ void mma(float (&c)[4], const u32 (&a)[4], const u32 (&b)[2]) {
         seismic_mma_m16n8k16_bf16(c, a, b);
@@ -153,9 +145,7 @@ struct OpBF16 {
     static constexpr u32 BIAS_POWER = 0x7F00u;
     // pair * factor (both halves; exact for powers of two), +0 for -0.
     __device__ static __forceinline__ u32 scale(u32 pair, u32 factor) {
-        u32 value;
-        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(pair), "r"(factor), "r"(0u));
-        return value;
+        return seismic_fma_bf16x2(pair, factor, 0u);
     }
 };
 
@@ -164,20 +154,14 @@ struct OpF16 {
     template <u32 OFFSET> __device__ static __forceinline__ u32 codes(u32 pair) {
         const u32 biased = pair | 0x64006400u;     // 1024 + code
         constexpr u32 negative = 0xE400u + OFFSET; // -(1024 + OFFSET), OFFSET < 1024
-        u32 value;
-        asm("fma.rn.f16x2 %0, %1, %2, %3;"
-            : "=r"(value)
-            : "r"(biased), "r"(0x3C003C00u), "r"(negative | (negative << 16)));
-        return value;
+        return seismic_fma_f16x2(biased, 0x3C003C00u, negative | (negative << 16));
     }
     __device__ static __forceinline__ u32 bytes(u32 slots_low, u32 slots_high, int i) {
         // 1024 + (code + 128) in each half, then subtract 1152.
         const u32 pair =
             detail::prmt(slots_low ^ 0x80808080u, slots_high ^ 0x80808080u, (u32)i | ((u32)(4 + i) << 4));
         const u32 biased = detail::prmt(pair, 0x64646464u, 0x4140u);
-        u32 value;
-        asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(biased), "r"(0x3C003C00u), "r"(0xE480E480u));
-        return value;
+        return seismic_fma_f16x2(biased, 0x3C003C00u, 0xE480E480u);
     }
     __device__ static __forceinline__ void mma(float (&c)[4], const u32 (&a)[4], const u32 (&b)[2]) {
         seismic_mma_m16n8k16_f16(c, a, b);
@@ -187,9 +171,7 @@ struct OpF16 {
     static constexpr int MANTISSA = 10;
     static constexpr u32 BIAS_POWER = 0x7800u;
     __device__ static __forceinline__ u32 scale(u32 pair, u32 factor) {
-        u32 value;
-        asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(pair), "r"(factor), "r"(0u));
-        return value;
+        return seismic_fma_f16x2(pair, factor, 0u);
     }
 };
 
@@ -808,7 +790,7 @@ struct UE4M3Scale {
             u32 pair;
             asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(pair) : "h"((u16)(fields >> (16 * h))));
             if constexpr (N != 0)
-                asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(FACTOR * 0x00010001u));
+                pair = seismic_mul_f16x2(pair, FACTOR * 0x00010001u);
             const float2 values = seismic_unpack_f16x2(pair);
             scale[2 * h] = values.x;
             scale[2 * h + 1] = values.y;
@@ -829,7 +811,7 @@ struct UE4M3Scale {
         for (int h = 0; h < 2; ++h) {
             const u32 placed = prmt(fields, 0u, h == 0 ? 0x4140u : 0x4342u) << 7;
             u32 pair = placed | ((placed + 0x00800080u) & 0x40004000u);
-            asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(FACTOR * 0x00010001u));
+            pair = seismic_mul_f16x2(pair, FACTOR * 0x00010001u);
             const float2 values = seismic_unpack_f16x2(pair);
             scale[2 * h] = values.x;
             scale[2 * h + 1] = values.y;
@@ -848,7 +830,7 @@ struct UE4M3Scale {
             u32 pair;
             asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(pair) : "h"((u16)fields));
             if constexpr (N != 0)
-                asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(FACTOR * 0x00010001u));
+                pair = seismic_mul_f16x2(pair, FACTOR * 0x00010001u);
             return pair;
 #else
             static_assert(8 + N <= 15 && N >= -15 && 448.0 * (double)(1u << (N > 0 ? N : 0)) <= 65504.0,
@@ -856,7 +838,7 @@ struct UE4M3Scale {
             constexpr u32 FACTOR = (u32)(23 + N) << 10; // 2^(8 + N) in f16
             const u32 placed = prmt(fields, 0u, 0x4140u) << 7;
             u32 pair = placed | ((placed + 0x00800080u) & 0x40004000u);
-            asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(FACTOR * 0x00010001u));
+            pair = seismic_mul_f16x2(pair, FACTOR * 0x00010001u);
             return pair;
 #endif
         } else {
@@ -3435,9 +3417,7 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
             auto bf16_s8_pair = [](u32 pair) -> u32 {
                 const u32 biased = (pair & 0x007F007Fu) | 0x43004300u;
                 const u32 negative = (pair & 0x00800080u) | 0xC300C300u;
-                u32 value;
-                asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(biased), "r"(0x3F803F80u), "r"(negative));
-                return value;
+                return seismic_fma_bf16x2(biased, 0x3F803F80u, negative);
             };
             a[0] = bf16_s8_pair(prmt(x, 0u, 0x4140u));
             a[1] = bf16_s8_pair(prmt(x, 0u, 0x4342u));
@@ -4158,11 +4138,7 @@ template <class G, class K> struct Records {
             return entries_at(tile, kblock / 4) + kblock % 4 / 2 * 512 + chunk * 16 + kblock % 2 * 8;
         }
     }
-    template <bool ENTRIES = true>
-    __device__ __forceinline__ Raw from_shared_trellis(const u8 *staged, u64 tile, u64 kblock, u32 lane,
-                                                       int half = -1) const {
-        return P::template from_shared_trellis<ENTRIES>(*this, staged, tile, kblock, lane, half);
-    }
+    // Records never use trellis-shared staging (`TRELLIS_SHARED = false`).
     __device__ __forceinline__ Raw from_shared(const u8 *staged, u32 lane) const {
         Raw raw;
         if constexpr (COMPACT12) {

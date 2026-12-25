@@ -22,6 +22,9 @@ use seismic_native_target::{
 pub struct CudaToolchain {
     device: Device,
     architecture: u32,
+    /// Whether the opened device is MetaX's: sources then form through
+    /// `cucc` instead of NVRTC.
+    metax: bool,
     /// The NVRTC formation for the device's architecture, or why there is
     /// none: every compile then fails with it.
     formation: Result<nvrtc::Formation, NativeCompilationError>,
@@ -35,6 +38,27 @@ impl CudaToolchain {
             .driver
             .version()
             .expect("the driver of an opened device reports its version");
+        let metax = device.context().driver.metax;
+        if metax {
+            let material = format!("metax;cucc {}", crate::metax::compiler_version());
+            return Self {
+                device,
+                architecture,
+                metax,
+                formation: Err(NativeCompilationError::ToolchainUnavailable(
+                    seismic_native_target::ToolchainUnavailable::Unusable {
+                        library: "nvrtc".into(),
+                        path: std::path::PathBuf::from("<meta-x>"),
+                        reason: "NVRTC is not used on MetaX".into(),
+                    },
+                )),
+                identity: ToolchainIdentity {
+                    namespace: "cuda",
+                    material,
+                    stored: format!("build {FORMATION_BUILD}"),
+                },
+            };
+        }
         let driver_api = crate::DriverApiVersion(u32::try_from(driver_version).unwrap_or(0));
         let formation = nvrtc::formation(architecture)
             .map_err(formation_error)
@@ -56,6 +80,7 @@ impl CudaToolchain {
         Self {
             device,
             architecture,
+            metax,
             formation,
             identity: ToolchainIdentity {
                 namespace: "cuda",
@@ -125,6 +150,25 @@ impl Toolchain for CudaToolchain {
         &self,
         source: &ProgramSource,
     ) -> Result<(Cubin, DirectModule), NativeCompilationError> {
+        if self.metax {
+            let compiled = crate::metax::compile(source)?;
+            let kernels = compiled
+                .lowered_names
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let program = DirectModule::load(&self.device, &compiled.image, &kernels)?;
+            let artifact = Cubin {
+                names: source
+                    .entries
+                    .iter()
+                    .map(|entry| entry.symbol.clone())
+                    .zip(compiled.lowered_names)
+                    .collect(),
+                image: compiled.image,
+            };
+            return Ok((artifact, program));
+        }
         self.formation.as_ref().map_err(Clone::clone)?;
         let compiled = form_program(source, self.architecture)?;
         let image = match compiled.output {
@@ -185,6 +229,7 @@ impl Toolchain for CudaToolchain {
 /// name paired with itself.
 pub struct CudaPtxToolchain {
     device: Device,
+    metax: bool,
     identity: ToolchainIdentity,
 }
 
@@ -195,11 +240,17 @@ impl CudaPtxToolchain {
             .driver
             .version()
             .expect("the driver of an opened device reports its version");
+        let metax = device.context().driver.metax;
         Self {
             device,
+            metax,
             identity: ToolchainIdentity {
                 namespace: "cuda-ptx",
-                material: ptx_material(version, architecture),
+                material: if metax {
+                    format!("metax;cucc {}", crate::metax::compiler_version())
+                } else {
+                    ptx_material(version, architecture)
+                },
                 stored: format!("build {FORMATION_BUILD}"),
             },
         }
@@ -224,6 +275,15 @@ impl Toolchain for CudaPtxToolchain {
     }
 
     fn compile(&self, source: &ProgramSource) -> Result<(Cubin, DirectModule), NativeCompilationError> {
+        if self.metax {
+            return Err(NativeCompilationError::ToolchainUnavailable(
+                seismic_native_target::ToolchainUnavailable::Unusable {
+                    library: "ptx".into(),
+                    path: std::path::PathBuf::from("<meta-x>"),
+                    reason: "PTX programs do not run on MetaX; native CUDA C++ sources are used instead".into(),
+                },
+            ));
+        }
         let image = compile_image(self.device.context(), &source.text).map_err(|error| ptx_failure(error, &source.text))?;
         let kernels = source.entries.iter().map(|entry| entry.symbol.as_str()).collect::<Vec<_>>();
         let program = DirectModule::load(&self.device, &image, &kernels)?;

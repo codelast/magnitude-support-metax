@@ -832,6 +832,9 @@ __device__ __forceinline__ void block_packed_codes(const Pro &pro, const float *
 // (`ptxas` `sm_120a`) cannot fold `(u64)ctaid.x << shift + base` into a uniform
 // `ULEA` missing `ULEA.HI.X`.
 __device__ __forceinline__ u8 *advance_row_bytes(u8 *base, u64 bytes) {
+#if defined(__MACACC__)
+    return reinterpret_cast<u8 *>(reinterpret_cast<u64>(base) + bytes);
+#else
     const u64 addr = reinterpret_cast<u64>(base);
     u64 sum;
     asm("{\n\t"
@@ -844,6 +847,7 @@ __device__ __forceinline__ u8 *advance_row_bytes(u8 *base, u64 bytes) {
         : "r"((u32)addr), "r"((u32)(addr >> 32)),
           "r"((u32)bytes), "r"((u32)(bytes >> 32)));
     return reinterpret_cast<u8 *>(sum);
+#endif
 }
 
 // FP4 tensor operations: block-scaled `mma.sync` with E2M1 operands and

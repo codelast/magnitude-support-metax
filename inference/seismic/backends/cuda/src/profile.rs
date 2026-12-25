@@ -140,9 +140,13 @@ impl DeviceLaunchLimits {
             })
         };
         let version = driver.version().map_err(unavailable)?;
-        let driver_api = DriverApiVersion(u32::try_from(version).map_err(|_| {
-            TargetError::UnsupportedDriver(format!("driver API version {version}"))
-        })?);
+        let driver_api = if driver.metax {
+            DriverApiVersion(12_090)
+        } else {
+            DriverApiVersion(u32::try_from(version).map_err(|_| {
+                TargetError::UnsupportedDriver(format!("driver API version {version}"))
+            })?)
+        };
         Ok(Self {
             max_grid: [
                 unsigned(attr::MAX_GRID_DIM_X)?,
@@ -276,6 +280,34 @@ fn admit_device(
     compute_capability: ComputeCapability,
     driver_api: DriverApiVersion,
 ) -> Result<(), TargetError> {
+    if crate::driver::is_metax_name(name) {
+        admit_driver(driver_api)?;
+        if !crate::metax::available() {
+            return Err(TargetError::DeviceUnavailable(format!(
+                "{name}: the MetaX `cucc` compiler is unavailable ({} does not exist)",
+                "/opt/maca/tools/cu-bridge/bin/cucc"
+            )));
+        }
+        crate::graph_cost::probe_graph_support(ordinal).map_err(|error| match error {
+            crate::graph_cost::GraphSupportError::MissingSymbol(symbol) => {
+                TargetError::UnsupportedDriver(format!(
+                    "{name}: CUDA driver lacks required graph entry point `{symbol}`"
+                ))
+            }
+            crate::graph_cost::GraphSupportError::Unsupported(driver_error) => {
+                TargetError::UnsupportedDriver(format!(
+                    "{name}: CUDA driver does not support required CUDA graph operations ({driver_error})"
+                ))
+            }
+            crate::graph_cost::GraphSupportError::ProbeFailed(detail) => {
+                TargetError::UnsupportedDriver(format!(
+                    "{name}: CUDA graph support probe failed: {detail}"
+                ))
+            }
+            crate::graph_cost::GraphSupportError::Busy(detail) => TargetError::DeviceBusy(detail),
+        })?;
+        return Ok(());
+    }
     let architecture = compute_capability.architecture();
     admit_device_with(
         name,
@@ -703,6 +735,21 @@ pub fn describe(ordinal: u32) -> Result<DeviceDescriptor, TargetError> {
             .check(device_uuid_v2(&mut uuid, handle), "device UUID")
             .map_err(unavailable)?;
     }
+    let hardware = decode_device_name(&mut name);
+    let metax = crate::driver::is_metax_name(&hardware);
+    let raw_compute_capability = read_compute_capability(&driver, handle)?;
+    let compute_capability = if metax {
+        ComputeCapability::SM80
+    } else {
+        raw_compute_capability
+    };
+    let driver_api = if metax {
+        DriverApiVersion(12_090)
+    } else {
+        DriverApiVersion(u32::try_from(version).map_err(|_| {
+            TargetError::UnsupportedDriver(format!("driver API version {version}"))
+        })?)
+    };
     let integrated = driver
         .attribute(attr::INTEGRATED, handle)
         .map_err(unavailable)?
@@ -714,7 +761,7 @@ pub fn describe(ordinal: u32) -> Result<DeviceDescriptor, TargetError> {
     Ok(DeviceDescriptor {
         ordinal,
         uuid,
-        name: decode_device_name(&mut name),
+        name: hardware,
         total_memory_bytes: memory as u64,
         allocation_granularity: crate::driver::device_granularity(&driver, handle).map_err(unavailable)?,
         integrated,
@@ -724,19 +771,21 @@ pub fn describe(ordinal: u32) -> Result<DeviceDescriptor, TargetError> {
                 .map_err(unavailable)?,
         )
         .map_err(|_| TargetError::DeviceUnavailable("negative L2 cache size".into()))?,
-        driver_api: DriverApiVersion(u32::try_from(version).map_err(|_| {
-            TargetError::UnsupportedDriver(format!("driver API version {version}"))
-        })?),
-        compute_capability: read_compute_capability(&driver, handle)?,
+        driver_api,
+        compute_capability,
         numa_node: numa_node(&driver, handle)?,
         luid: luid(&driver, handle)?,
         pci: [pci(attr::PCI_DOMAIN_ID)?, pci(attr::PCI_BUS_ID)?, pci(attr::PCI_DEVICE_ID)?],
-        properties: read_properties(&driver, handle)?,
+        properties: read_properties(&driver, handle, metax, compute_capability)?,
     })
 }
 
-fn read_properties(driver: &Driver, handle: c_int) -> Result<Properties, TargetError> {
-    let compute_capability = read_compute_capability(driver, handle)?;
+fn read_properties(
+    driver: &Driver,
+    handle: c_int,
+    metax: bool,
+    compute_capability: ComputeCapability,
+) -> Result<Properties, TargetError> {
     let unsigned = |key: c_int| -> Result<u32, TargetError> {
         let value = driver.attribute(key, handle).map_err(unavailable)?;
         u32::try_from(value).map_err(|_| {
@@ -746,7 +795,10 @@ fn read_properties(driver: &Driver, handle: c_int) -> Result<Properties, TargetE
     Ok(seismic_lang::device::cuda::describe(
         &Attributes {
             multiprocessor_count: u64::from(unsigned(attr::MULTIPROCESSOR_COUNT)?),
-            warp_size: u64::from(unsigned(attr::WARP_SIZE)?),
+            // Magnitude's CUDA kernels assume a 32-lane warp. MetaX's MACA
+            // reports a 64-lane wave; the CUDA-compatibility intrinsics run
+            // each 32-lane half independently, so the backend presents 32.
+            warp_size: if metax { 32 } else { u64::from(unsigned(attr::WARP_SIZE)?) },
             max_threads_per_block: u64::from(unsigned(attr::MAX_THREADS_PER_BLOCK)?),
             max_threads_per_multiprocessor: u64::from(unsigned(
                 attr::MAX_THREADS_PER_MULTIPROCESSOR,
@@ -762,7 +814,8 @@ fn read_properties(driver: &Driver, handle: c_int) -> Result<Properties, TargetE
             max_grid_dim_z: u64::from(unsigned(attr::MAX_GRID_DIM_Z)?),
             l2_cache_size: u64::from(unsigned(attr::L2_CACHE_SIZE)?),
             cooperative_launch: unsigned(attr::COOPERATIVE_LAUNCH)? == 1,
-            fp4_mma: compute_capability.major == 12
+            fp4_mma: !metax
+                && compute_capability.major == 12
                 && nvrtc::formation(compute_capability.architecture())
                     .is_ok_and(|formation| formation.supports_fp4_mma()),
             max_registers_per_block: u64::from(unsigned(attr::MAX_REGISTERS_PER_BLOCK)?),
@@ -854,11 +907,19 @@ pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetErr
             .map_err(unavailable)?;
     }
     let hardware = decode_device_name(&mut name);
-    let compute_capability = read_compute_capability(&driver, handle)?;
-    let driver_api =
+    let metax = crate::driver::is_metax_name(&hardware);
+    let compute_capability = if metax {
+        ComputeCapability::SM80
+    } else {
+        read_compute_capability(&driver, handle)?
+    };
+    let driver_api = if metax {
+        DriverApiVersion(12_090)
+    } else {
         DriverApiVersion(u32::try_from(version).map_err(|_| {
             TargetError::UnsupportedDriver(format!("driver API version {version}"))
-        })?);
+        })?)
+    };
     admit_device(ordinal, &hardware, compute_capability, driver_api)?;
     let blackwell_100_family = in_blackwell_100_family(compute_capability, driver_api);
     let ptx = if blackwell_100_family {
@@ -879,7 +940,7 @@ pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetErr
     } else {
         TensorMemory::Unavailable
     };
-    let properties = read_properties(&driver, handle)?;
+    let properties = read_properties(&driver, handle, metax, compute_capability)?;
     let kernel_parameter_bytes = kernel_parameter_bytes(driver_api);
     let global_memory_bytes = memory as u64;
     let specs = CudaDeviceInfo {
@@ -964,16 +1025,20 @@ pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetErr
         backend_revision: BACKEND_REVISION,
         hardware,
         driver: driver_api.to_string(),
-        toolchain: format!(
-            "driver-jit ptx{}.{} sm_{}{}",
-            specs.ptx.isa_major,
-            specs.ptx.isa_minor,
-            specs.ptx.architecture,
-            match specs.ptx.feature_set {
-                PtxFeatureSet::Baseline => "",
-                PtxFeatureSet::Family => "f",
-            }
-        ),
+        toolchain: if metax {
+            format!("metax cucc {}", crate::metax::compiler_version())
+        } else {
+            format!(
+                "driver-jit ptx{}.{} sm_{}{}",
+                specs.ptx.isa_major,
+                specs.ptx.isa_minor,
+                specs.ptx.architecture,
+                match specs.ptx.feature_set {
+                    PtxFeatureSet::Baseline => "",
+                    PtxFeatureSet::Family => "f",
+                }
+            )
+        },
         fingerprint: fingerprint(&specs, &limits, &dtypes, &numerics),
     };
     Ok(DiscoveredTarget {

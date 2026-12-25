@@ -10,7 +10,9 @@
 # A converting block's mirror of the row tile it converts, written to the
 # record whole (`cuda/lib/streaming/window.cuh`, `Mirror`): its dynamic shared
 # memory: 32 KiB, which holds a 35B row tile.
-const MIRROR_BYTES = 32768
+# MetaX caps static + dynamic shared memory at 64 KiB; the smallest row-tile
+# mirror still uses the direct (non-mirrored) placement when a tile exceeds it.
+const MIRROR_BYTES = 28672
 
 native routed_step for cuda from "cuda/routed_step.cu":
     launch routed_step:

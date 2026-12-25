@@ -22,9 +22,15 @@ namespace detail {
 
 // The smaller of a and b, NaN if either is.
 __device__ __forceinline__ float min_nan(float a, float b) {
+#if defined(__MACACC__)
+    if (a != a || b != b)
+        return a + b;
+    return a < b ? a : b;
+#else
     float result;
     asm("min.NaN.f32 %0, %1, %2;" : "=f"(result) : "f"(a), "f"(b));
     return result;
+#endif
 }
 
 // v >= 0 onto UE4M3 (exponent bias 7, three mantissa bits, subnormal
@@ -58,9 +64,16 @@ __device__ __forceinline__ float e2m1(float v) {
 // The larger of `peak` and |x|, NaN if either is: a group's peak, taken over
 // its values in any order.
 __device__ __forceinline__ float peak_with(float peak, float x) {
+#if defined(__MACACC__)
+    const float magnitude = fabsf(x);
+    if (peak != peak || magnitude != magnitude)
+        return peak + magnitude;
+    return peak > magnitude ? peak : magnitude;
+#else
     float result;
     asm("max.NaN.f32 %0, %1, %2;" : "=f"(result) : "f"(peak), "f"(fabsf(x)));
     return result;
+#endif
 }
 
 // ---------------------------------------------------------------------------

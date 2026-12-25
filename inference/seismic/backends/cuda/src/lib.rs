@@ -11,7 +11,18 @@ mod driver;
 mod enqueue;
 mod executor;
 mod graph_cost;
+mod metax;
 pub mod model;
+
+/// Whether MetaX's CUDA compatibility compiler (`cucc`) is present.
+pub fn metax_available() -> bool {
+    metax::available()
+}
+
+/// The MetaX compiler release used for the formation identity.
+pub fn metax_compiler_version() -> String {
+    metax::compiler_version()
+}
 mod nvml;
 pub mod nvrtc;
 mod open;

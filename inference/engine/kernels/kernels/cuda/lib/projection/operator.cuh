@@ -294,6 +294,12 @@ struct SegmentSet<ZEROES_, Types<Ws...>, Types<Os...>, EMPTY_> {
     __host__ __device__ constexpr SegmentSet(Rows<COUNT> r, Members<Ws...> weights, Members<Os...> epilogues)
         : rows(r), w(weights), o(epilogues) {}
 };
+#else
+// The tag the ordered GEMV forms pass by segment index; unsegmented entries
+// reach no segment of this kind, but the template definitions still name it.
+template <int I> struct SegmentIndex {
+    static constexpr int value = I;
+};
 #endif
 
 template <unsigned OPERAND, class List> struct OperandsOf;

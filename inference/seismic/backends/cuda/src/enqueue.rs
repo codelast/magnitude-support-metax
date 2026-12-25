@@ -47,8 +47,10 @@ pub(crate) struct Enqueue {
 
 impl Enqueue {
     /// The enqueue calls of `library` (the loaded driver), its optional
-    /// ones where it has them.
-    pub(crate) fn load(library: &Library) -> Result<Self, String> {
+    /// ones where it has them. On MetaX the unversioned copy entry points
+    /// are selected: its `_v2` symbols are `CUDA_ERROR_NOT_SUPPORTED` or
+    /// absent.
+    pub(crate) fn load(library: &Library, metax: bool) -> Result<Self, String> {
         unsafe fn required<T: Copy>(library: &Library, symbol: &str) -> Result<T, String> {
             unsafe {
                 library
@@ -60,13 +62,16 @@ impl Enqueue {
         unsafe fn optional<T: Copy>(library: &Library, symbol: &str) -> Option<T> {
             unsafe { library.get::<T>(format!("{symbol}\0").as_bytes()).ok().map(|symbol| *symbol) }
         }
+        let copy = |modern: &str, legacy: &str| -> String {
+            if metax { legacy.to_owned() } else { modern.to_owned() }
+        };
         unsafe {
             Ok(Self {
                 launch: required(library, "cuLaunchKernel")?,
                 launch_cooperative: required(library, "cuLaunchCooperativeKernel")?,
-                upload_async: required(library, "cuMemcpyHtoDAsync_v2")?,
-                download_async: required(library, "cuMemcpyDtoHAsync_v2")?,
-                memcpy_device_async: required(library, "cuMemcpyDtoDAsync_v2")?,
+                upload_async: required(library, &copy("cuMemcpyHtoDAsync_v2", "cuMemcpyHtoDAsync"))?,
+                download_async: required(library, &copy("cuMemcpyDtoHAsync_v2", "cuMemcpyDtoHAsync"))?,
+                memcpy_device_async: required(library, &copy("cuMemcpyDtoDAsync_v2", "cuMemcpyDtoDAsync"))?,
                 memcpy_peer_async: required(library, "cuMemcpyPeerAsync")?,
                 memset_d8_async: required(library, "cuMemsetD8Async")?,
                 memset_d16_async: required(library, "cuMemsetD16Async")?,
@@ -74,8 +79,8 @@ impl Enqueue {
                 memset_d2d32_async: required(library, "cuMemsetD2D32Async")?,
                 event_record: required(library, "cuEventRecord")?,
                 stream_wait_event: required(library, "cuStreamWaitEvent")?,
-                stream_wait_value_32: optional(library, "cuStreamWaitValue32_v2"),
-                stream_write_value_32: optional(library, "cuStreamWriteValue32_v2"),
+                stream_wait_value_32: optional(library, &copy("cuStreamWaitValue32_v2", "cuStreamWaitValue32")),
+                stream_write_value_32: optional(library, &copy("cuStreamWriteValue32_v2", "cuStreamWriteValue32")),
                 graph_launch: optional(library, "cuGraphLaunch"),
             })
         }
