@@ -856,11 +856,17 @@ template <class W> __host__ __device__ constexpr bool is_scaled_gemm() {
     return IsScaledGemm<W>::value;
 }
 
-template <int NB, class Src, class W, class Sums>
+template <int NB, bool ROW, class Src, class W, class Sums>
 __device__ __forceinline__ void gemv_accumulate(float (&acc)[NB][4], const typename W::Raw &raw, const W &w,
                                                 const typename W::Block &block, int q, const u32 (&b)[NB][4][2],
                                                 const Sums &sums, u32 M = 8u * NB) {
     static_assert(Sums::GROUP == bias_group<W> || !W::BIAS, "a biased weight folds its groups' operand sums");
+    auto mma = [](float (&c)[4], const u32 (&a)[4], const u32 (&b2)[2]) {
+        if constexpr (ROW)
+            Op::mma_one(c, a, b2);
+        else
+            Op::mma(c, a, b2);
+    };
     if constexpr (direct_operand_scale<W>()) {
         static_assert(W::GROUPS == 4 && W::GROUP == 16 && !W::BIAS,
                       "direct operand scale expects 4 unbiased group-16 scales");
@@ -887,7 +893,7 @@ __device__ __forceinline__ void gemv_accumulate(float (&acc)[NB][4], const typen
                     for (int nb = 0; nb < NB; ++nb) {
                         if (nb > 0 && 8u * (u32)nb >= M)
                             continue;
-                        Op::mma(acc[nb], a, b[nb][step]);
+                        mma(acc[nb], a, b[nb][step]);
                     }
                 }
             }
@@ -914,7 +920,7 @@ __device__ __forceinline__ void gemv_accumulate(float (&acc)[NB][4], const typen
                 for (int nb = 0; nb < NB; ++nb) {
                     if (nb > 0 && 8u * (u32)nb >= M)
                         continue;
-                    Op::mma(acc[nb], a, b[nb][step]);
+                    mma(acc[nb], a, b[nb][step]);
                 }
             }
         }
@@ -949,9 +955,9 @@ __device__ __forceinline__ void gemv_accumulate(float (&acc)[NB][4], const typen
             for (int nb = 0; nb < NB; ++nb) {
                 if (nb > 0 && 8u * (u32)nb >= M)
                     continue;
-                Op::mma(p[nb], a, b[nb][group * STEPS + j]);
+                mma(p[nb], a, b[nb][group * STEPS + j]);
                 if constexpr (W::HAS_RESIDUAL)
-                    Op::mma(p_lo[nb], a_lo, b[nb][group * STEPS + j]);
+                    mma(p_lo[nb], a_lo, b[nb][group * STEPS + j]);
             }
         }
         // p[nb]: (row g, col 2t), (row g, col 2t+1), (row g+8, col 2t), (row g+8, col 2t+1).
@@ -1028,10 +1034,16 @@ __device__ __forceinline__ void gemv_accumulate_s8(float (&acc)[NB][4], const R 
 #pragma unroll
         for (int nb = 0; nb < NB; ++nb) {
             int p[4] = {GEMM_S8_BIAS, GEMM_S8_BIAS, GEMM_S8_BIAS, GEMM_S8_BIAS};
-            seismic_mma_m16n8k32_s8(p, a, b[nb]);
+            if constexpr (ONE)
+                seismic_mma_m16n8k32_s8_one(p, a, b[nb]);
+            else
+                seismic_mma_m16n8k32_s8(p, a, b[nb]);
             if constexpr (W::HAS_RESIDUAL) {
                 int p_lo[4] = {GEMM_S8_BIAS, GEMM_S8_BIAS, GEMM_S8_BIAS, GEMM_S8_BIAS};
-                seismic_mma_m16n8k32_s8(p_lo, a_lo, b[nb]);
+                if constexpr (ONE)
+                    seismic_mma_m16n8k32_s8_one(p_lo, a_lo, b[nb]);
+                else
+                    seismic_mma_m16n8k32_s8(p_lo, a_lo, b[nb]);
                 fold(acc[nb], p, p_lo, 32 * h / W::GROUP, x[nb]);
             } else {
                 fold(acc[nb], p, none, 32 * h / W::GROUP, x[nb]);
@@ -1051,9 +1063,16 @@ __device__ __forceinline__ void gemv_accumulate_s8(float (&acc)[NB][4], const R 
             for (int nb = 0; nb < NB; ++nb) {
                 int p[4] = {GEMM_S8_BIAS, GEMM_S8_BIAS, GEMM_S8_BIAS, GEMM_S8_BIAS};
                 int sum[4] = {GEMM_S8_BIAS, GEMM_S8_BIAS, GEMM_S8_BIAS, GEMM_S8_BIAS};
-                seismic_mma_m16n8k32_s8(p, held, b[nb]);
-                if constexpr (W::BIAS)
-                    seismic_mma_m16n8k32_s8(sum, all, b[nb]);
+                if constexpr (ONE)
+                    seismic_mma_m16n8k32_s8_one(p, held, b[nb]);
+                else
+                    seismic_mma_m16n8k32_s8(p, held, b[nb]);
+                if constexpr (W::BIAS) {
+                    if constexpr (ONE)
+                        seismic_mma_m16n8k32_s8_one(sum, all, b[nb]);
+                    else
+                        seismic_mma_m16n8k32_s8(sum, all, b[nb]);
+                }
                 fold(acc[nb], p, sum, 2 * h + part, x[nb]);
             }
         }
@@ -1687,11 +1706,11 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
 #pragma unroll
             for (int i = 0; i < TPW; ++i)
                 if (tile0 + i < tiles) {
-                    gemv_accumulate<NB, Src>(acc[0][i], ra_tile[i], wa, ba[i], q, b, sums, M);
+                    gemv_accumulate<NB, ROW, Src>(acc[0][i], ra_tile[i], wa, ba[i], q, b, sums, M);
                     if constexpr (PAIR && OWN_B)
-                        gemv_accumulate<NB, Src>(acc[1][i], rb_tile[i], wb, bb[i], q, b, sums_b, M);
+                        gemv_accumulate<NB, ROW, Src>(acc[1][i], rb_tile[i], wb, bb[i], q, b, sums_b, M);
                     else if constexpr (PAIR)
-                        gemv_accumulate<NB, Src>(acc[1][i], rb_tile[i], wb, bb[i], q, b, sums, M);
+                        gemv_accumulate<NB, ROW, Src>(acc[1][i], rb_tile[i], wb, bb[i], q, b, sums, M);
                 }
         }
     };
@@ -1822,6 +1841,13 @@ __device__ __forceinline__ void gemv_entries_kblock(float (&acc)[NB][4], const W
     const u32 lane = threadIdx.x % 32;
     const u32 g = lane / 4, t = lane % 4;
     const float *factors = nullptr;
+    constexpr bool ROW = is_shared_row<Pro>;
+    auto mma = [](float (&c)[4], const u32 (&a)[4], const u32 (&b)[2]) {
+        if constexpr (ROW)
+            Op::mma_one(c, a, b);
+        else
+            Op::mma(c, a, b);
+    };
     const typename W::PreparedEntries prepared = W::prepare_entries(raw);
 #pragma unroll
     for (int group = 0; group < W::GROUPS; ++group) {
@@ -1850,8 +1876,8 @@ __device__ __forceinline__ void gemv_entries_kblock(float (&acc)[NB][4], const W
                 const uint4 x = is_shared_row<Pro> || m < M ? pro.octet(factors, m, k) : make_uint4(0u, 0u, 0u, 0u);
                 const u32 b0[2] = {x.x, x.y};
                 const u32 b1[2] = {x.z, x.w};
-                Op::mma(d[nb], a0, b0);
-                Op::mma(d[nb], a1, b1);
+                mma(d[nb], a0, b0);
+                mma(d[nb], a1, b1);
             }
         } else {
 #pragma unroll
@@ -1869,7 +1895,7 @@ __device__ __forceinline__ void gemv_entries_kblock(float (&acc)[NB][4], const W
                     const bool feeds = is_shared_row<Pro> || m < M;
                     const uint2 x = feeds ? pro.quad(factors, m, k) : make_uint2(0u, 0u);
                     const u32 b[2] = {x.x, x.y};
-                    Op::mma(d[nb], a, b);
+                    mma(d[nb], a, b);
                 }
             }
         }
@@ -1897,6 +1923,13 @@ __device__ __forceinline__ void gemv_entries_kblock_pair(float (&acc_a)[NB][4], 
     const u32 lane = threadIdx.x % 32;
     const u32 g = lane / 4, t = lane % 4;
     const float *factors = nullptr;
+    constexpr bool ROW = is_shared_row<Pro>;
+    auto mma = [](float (&c)[4], const u32 (&a)[4], const u32 (&b)[2]) {
+        if constexpr (ROW)
+            Op::mma_one(c, a, b);
+        else
+            Op::mma(c, a, b);
+    };
     const typename W::PreparedEntries prep_a = W::prepare_entries(raw_a);
     const typename W::PreparedEntries prep_b = W::prepare_entries(raw_b);
 #pragma unroll
@@ -1932,10 +1965,10 @@ __device__ __forceinline__ void gemv_entries_kblock_pair(float (&acc_a)[NB][4], 
                 const uint4 x = is_shared_row<Pro> || m < M ? pro.octet(factors, m, k) : make_uint4(0u, 0u, 0u, 0u);
                 const u32 b0[2] = {x.x, x.y};
                 const u32 b1[2] = {x.z, x.w};
-                Op::mma(da[nb], a0_a, b0);
-                Op::mma(da[nb], a1_a, b1);
-                Op::mma(db[nb], a0_b, b0);
-                Op::mma(db[nb], a1_b, b1);
+                mma(da[nb], a0_a, b0);
+                mma(da[nb], a1_a, b1);
+                mma(db[nb], a0_b, b0);
+                mma(db[nb], a1_b, b1);
             }
         } else {
 #pragma unroll
@@ -1955,8 +1988,8 @@ __device__ __forceinline__ void gemv_entries_kblock_pair(float (&acc_a)[NB][4], 
                     const bool feeds = is_shared_row<Pro> || m < M;
                     const uint2 x = feeds ? pro.quad(factors, m, k) : make_uint2(0u, 0u);
                     const u32 b[2] = {x.x, x.y};
-                    Op::mma(da[nb], aa, b);
-                    Op::mma(db[nb], ab, b);
+                    mma(da[nb], aa, b);
+                    mma(db[nb], ab, b);
                 }
             }
         }
@@ -2134,6 +2167,13 @@ __device__ __forceinline__ void gemv_records_group(const Ready &ready, u32 M, u6
     }
     const auto pro = ready();
     static_assert(decltype(ready())::FACTORS == 0, "a GEMV reads its operands in place");
+    constexpr bool ROW = is_shared_row<decltype(ready())>;
+    auto mma = [](float (&c)[4], const u32 (&a)[4], const u32 (&b2)[2]) {
+        if constexpr (ROW)
+            Op::mma_one(c, a, b2);
+        else
+            Op::mma(c, a, b2);
+    };
     if constexpr (!PER_GROUP_TABLE || Barrier::GROUPS == 1) {
         __syncthreads();
     } else {
@@ -2168,8 +2208,8 @@ __device__ __forceinline__ void gemv_records_group(const Ready &ready, u32 M, u6
                         const uint4 x = is_shared_row<decltype(ready())> || m < M ? pro.octet(factors, m, k)
                                                                                   : make_uint4(0u, 0u, 0u, 0u);
                         const u32 b0[2] = {x.x, x.y}, b1[2] = {x.z, x.w};
-                        Op::mma(d, a0, b0);
-                        Op::mma(d, a1, b1);
+                        mma(d, a0, b0);
+                        mma(d, a1, b1);
                         sum[nb][0] = seismic_fma_rn(s0, d[0], sum[nb][0]);
                         sum[nb][1] = seismic_fma_rn(s0, d[1], sum[nb][1]);
                         sum[nb][2] = seismic_fma_rn(s1, d[2], sum[nb][2]);
@@ -2203,7 +2243,7 @@ __device__ __forceinline__ void gemv_records_group(const Ready &ready, u32 M, u6
                         const uint2 x = is_shared_row<decltype(ready())> || m < M ? pro.quad(factors, m, k)
                                                                                   : make_uint2(0u, 0u);
                         const u32 b[2] = {x.x, x.y};
-                        Op::mma(d, a, b);
+                        mma(d, a, b);
                         sum[nb][0] = seismic_fma_rn(s0, d[0], sum[nb][0]);
                         sum[nb][1] = seismic_fma_rn(s0, d[1], sum[nb][1]);
                         sum[nb][2] = seismic_fma_rn(s1, d[2], sum[nb][2]);
@@ -2248,10 +2288,10 @@ __device__ __forceinline__ void gemv_records_group(const Ready &ready, u32 M, u6
                         const uint4 x = is_shared_row<decltype(ready())> || m < M ? pro.octet(factors, m, k)
                                                                                   : make_uint4(0u, 0u, 0u, 0u);
                         const u32 b0[2] = {x.x, x.y}, b1[2] = {x.z, x.w};
-                        Op::mma(da, a0_a, b0);
-                        Op::mma(da, a1_a, b1);
-                        Op::mma(db, a0_b, b0);
-                        Op::mma(db, a1_b, b1);
+                        mma(da, a0_a, b0);
+                        mma(da, a1_a, b1);
+                        mma(db, a0_b, b0);
+                        mma(db, a1_b, b1);
                         sum_a[nb][0] = seismic_fma_rn(s0_a, da[0], sum_a[nb][0]);
                         sum_a[nb][1] = seismic_fma_rn(s0_a, da[1], sum_a[nb][1]);
                         sum_a[nb][2] = seismic_fma_rn(s1_a, da[2], sum_a[nb][2]);

@@ -137,6 +137,15 @@ struct OpBF16 {
     __device__ static __forceinline__ void mma(float (&c)[4], const u32 (&a)[4], const u32 (&b)[2]) {
         seismic_mma_m16n8k16_bf16(c, a, b);
     }
+    // One-row GEMV block: only column 0 is stored, and all B columns hold the
+    // same activation row.
+    __device__ static __forceinline__ void mma_one(float (&c)[4], const u32 (&a)[4], const u32 (&b)[2]) {
+#if defined(__MACACC__)
+        seismic_mma_m16n8k16_bf16_one(c, a, b);
+#else
+        seismic_mma_m16n8k16_bf16(c, a, b);
+#endif
+    }
     __device__ static __forceinline__ float2 unpack(u32 pair) { return seismic_unpack_bf16x2(pair); }
     static constexpr u32 ONES = 0x3F803F80u;
     // Explicit mantissa bits, and 2^bias (the factor from an integer
@@ -165,6 +174,13 @@ struct OpF16 {
     }
     __device__ static __forceinline__ void mma(float (&c)[4], const u32 (&a)[4], const u32 (&b)[2]) {
         seismic_mma_m16n8k16_f16(c, a, b);
+    }
+    __device__ static __forceinline__ void mma_one(float (&c)[4], const u32 (&a)[4], const u32 (&b)[2]) {
+#if defined(__MACACC__)
+        seismic_mma_m16n8k16_f16_one(c, a, b);
+#else
+        seismic_mma_m16n8k16_f16(c, a, b);
+#endif
     }
     __device__ static __forceinline__ float2 unpack(u32 pair) { return seismic_unpack_f16x2(pair); }
     static constexpr u32 ONES = 0x3C003C00u;
