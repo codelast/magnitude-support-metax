@@ -383,6 +383,63 @@ __device__ __forceinline__ void seismic_mma_m16n8k16_bf16(float (&acc)[4], const
                                                           const unsigned (&b)[2]) {
     seismic_metax_mma_m16n8k16_f32<true>(acc, a, b);
 }
+
+// Single-column MMA for one-row GEMV blocks (`SharedRow` / `S8Rows<true>`):
+// every one-row block replicates the same activation column across all B
+// fragment columns, and the epilogue stores only column 0 (on lanes t = 0).
+// Keeping the exact per-k accumulation order preserves bit-identical results
+// with the multi-row GEMV path while halving the FMA chain and B shuffles.
+template <bool BF16>
+__device__ __forceinline__ void seismic_metax_mma_m16n8k16_f32_one(float (&acc)[4],
+                                                                  const unsigned (&a)[4],
+                                                                  const unsigned (&b)[2]) {
+    const int lane = (int)seismic_metax_lane();
+    const int group = lane >> 2;
+    const int thread = lane & 3;
+    (void)thread;
+    float a_row_g[16];
+    float a_row_g8[16];
+    float b_col0[16];
+#pragma unroll
+    for (int tp = 0; tp < 4; ++tp) {
+        const int source = group * 4 + tp;
+        const float2 p0 = seismic_metax_unpack_pair(__shfl_sync(0xffffffffu, a[0], source), BF16);
+        const float2 p2 = seismic_metax_unpack_pair(__shfl_sync(0xffffffffu, a[2], source), BF16);
+        const float2 p1 = seismic_metax_unpack_pair(__shfl_sync(0xffffffffu, a[1], source), BF16);
+        const float2 p3 = seismic_metax_unpack_pair(__shfl_sync(0xffffffffu, a[3], source), BF16);
+        a_row_g[2 * tp] = p0.x;
+        a_row_g[2 * tp + 1] = p0.y;
+        a_row_g[8 + 2 * tp] = p2.x;
+        a_row_g[8 + 2 * tp + 1] = p2.y;
+        a_row_g8[2 * tp] = p1.x;
+        a_row_g8[2 * tp + 1] = p1.y;
+        a_row_g8[8 + 2 * tp] = p3.x;
+        a_row_g8[8 + 2 * tp + 1] = p3.y;
+        const float2 q0 = seismic_metax_unpack_pair(__shfl_sync(0xffffffffu, b[0], tp), BF16);
+        const float2 q1 = seismic_metax_unpack_pair(__shfl_sync(0xffffffffu, b[1], tp), BF16);
+        b_col0[2 * tp] = q0.x;
+        b_col0[2 * tp + 1] = q0.y;
+        b_col0[8 + 2 * tp] = q1.x;
+        b_col0[8 + 2 * tp + 1] = q1.y;
+    }
+    float c00 = acc[0], c10 = acc[2];
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        c00 = __fmaf_rn(a_row_g[k], b_col0[k], c00);
+        c10 = __fmaf_rn(a_row_g8[k], b_col0[k], c10);
+    }
+    acc[0] = c00;
+    acc[2] = c10;
+}
+
+__device__ __forceinline__ void seismic_mma_m16n8k16_f16_one(float (&acc)[4], const unsigned (&a)[4],
+                                                            const unsigned (&b)[2]) {
+    seismic_metax_mma_m16n8k16_f32_one<false>(acc, a, b);
+}
+__device__ __forceinline__ void seismic_mma_m16n8k16_bf16_one(float (&acc)[4], const unsigned (&a)[4],
+                                                             const unsigned (&b)[2]) {
+    seismic_metax_mma_m16n8k16_f32_one<true>(acc, a, b);
+}
 __device__ __forceinline__ void seismic_mma_m16n8k16_f16_acc16(unsigned (&acc)[2],
                                                                const unsigned (&a)[4],
                                                                const unsigned (&b)[2]) {
@@ -448,6 +505,27 @@ __device__ __forceinline__ void seismic_mma_m16n8k32_s8(int (&acc)[4], const uns
                                                         const unsigned (&b)[2]) {
     seismic_metax_mma_m16n8k16_s8_accum(acc, a[0], a[1], b[0]);
     seismic_metax_mma_m16n8k16_s8_accum(acc, a[2], a[3], b[1]);
+}
+
+// Single-column INT8 MMA for one-row GEMV blocks. The one-row B fragment is
+// replicated across all output columns, so every lane already holds the
+// activation bytes matching its own A fragment's K slice. Integer addition is
+// exact, letting us split K across the four lanes of a row group and reduce
+// once; only column 0 products (row g and g + 8) are formed.
+__device__ __forceinline__ void seismic_mma_m16n8k32_s8_one(int (&acc)[4], const unsigned (&a)[4],
+                                                           const unsigned (&b)[2]) {
+    int p0 = 0;
+    int p2 = 0;
+    p0 = seismic_dp4a_s8(a[0], b[0], p0);
+    p0 = seismic_dp4a_s8(a[2], b[1], p0);
+    p2 = seismic_dp4a_s8(a[1], b[0], p2);
+    p2 = seismic_dp4a_s8(a[3], b[1], p2);
+    p0 += (int)seismic_shfl_xor_u32((unsigned)p0, 1u);
+    p0 += (int)seismic_shfl_xor_u32((unsigned)p0, 2u);
+    p2 += (int)seismic_shfl_xor_u32((unsigned)p2, 1u);
+    p2 += (int)seismic_shfl_xor_u32((unsigned)p2, 2u);
+    acc[0] += p0;
+    acc[2] += p2;
 }
 __device__ __forceinline__ void seismic_mma_m16n8k16_s8(int (&acc)[4], unsigned a0, unsigned a1,
                                                         unsigned b) {
